@@ -362,7 +362,11 @@ func (g *Group) reserveNAbortWait(blockChan chan struct{}, reserveN int) {
 		counter, ok = g.counterUpdate(counter, -reserveN, 0)
 	}
 
-	counter := g.notifyFree(blockChan)
+	// note: the aborted call may have been holding back smaller calls that
+	// there's room for, and that room is always less than reserveN, otherwise
+	// this call would have fit. so reserveN notifications are enough to let
+	// all of them in.
+	counter := g.notifyFree(blockChan, reserveN)
 	g.notifyWait(counterParts(counter))
 }
 
@@ -460,7 +464,7 @@ func (g *Group) FreeN(n int) {
 	var active int32
 	if blockChan == nil {
 		counter := g.counter.Add(uint64(-n))
-		active = int32(counter)
+		_, active = counterParts(counter)
 	} else {
 		for ok := false; !ok; {
 			counter := g.counter.Load()
@@ -470,7 +474,7 @@ func (g *Group) FreeN(n int) {
 
 		// notify any blocked ReserveN calls of the counter update,
 		// and make sure the counter values are updated.
-		counter := g.notifyFree(blockChan.(chan struct{}))
+		counter := g.notifyFree(blockChan.(chan struct{}), n)
 		pending, _ = counterParts(counter)
 	}
 
@@ -483,18 +487,31 @@ func (g *Group) FreeN(n int) {
 	}
 }
 
-func (g *Group) notifyFree(blockChan chan struct{}) (counter uint64) {
+// notifyFree wakes up blocked Reserve calls, one for each of the n that got
+// freed, for as long as there are blocked calls.
+//
+// each notification wakes up a single blocked call, which gets in if it fits,
+// so freeing n at once has to notify n times to match n calls freeing 1 each.
+// otherwise, a single notification would let a single call in, and leave the
+// rest blocked with room available, until some later Free call.
+//
+// note: the notifications are not passed on by the calls that get in, as that
+// would keep refilling the room with small calls, and starve a blocked call
+// that needs more than what any single Free call frees.
+func (g *Group) notifyFree(blockChan chan struct{}, n int) (counter uint64) {
 	counter = g.counter.Load()
 	pending, _ := counterParts(counter)
 
 	// this will avoid Free missing an opportunity to wake up a Reserve.
-	for int(pending) > 0 {
+	for int(pending) > 0 && n > 0 {
 		// attempt to wakeup a Reserve call, or update pending until it's 0.
 		select {
 		case blockChan <- struct{}{}:
 			// woke up 1 blocked Reserve call...
+			n--
+
 			counter = g.counter.Load()
-			return counter
+			pending, _ = counterParts(counter)
 		default:
 			// the Reserve call aborted, so re-sync.
 			runtime.Gosched()
@@ -519,6 +536,25 @@ func (g *Group) notifyWait(pending uint32, active int32) {
 	// waitChan will be nil only if no Wait calls have been made.
 	waitChan := g.waitChan.Load()
 	if waitChan == nil || waitChan == nilChan {
+		return
+	}
+
+	// the pending and active values are what this Free call got from its own
+	// counter update, and they are stale by now: the Group can have left zero
+	// since, through a new Reserve call, and the waitChan loaded above can have
+	// been created after that, by a wait call that waits for that Reserve.
+	// closing it based on the stale values would wake up that wait call while
+	// its Reserve is still not freed.
+	//
+	// so read the counter again, now that the waitChan is loaded: a zero here
+	// is one that the Group reached while this waitChan exists, which is what
+	// it waits for.
+	// if it's not zero, there's a later Free call that will bring the Group to
+	// zero, and it will be the one to close the waitChan.
+	//
+	// note: the order matters, the counter must be read after the waitChan.
+	pending, active = counterParts(g.counter.Load())
+	if pending > 0 || active > 0 {
 		return
 	}
 
@@ -602,6 +638,20 @@ func (g *Group) initWaitChanSlow(waitChan any) chan struct{} {
 	// again at this point.
 	loadedWaitChan := g.waitChan.Load()
 	if loadedWaitChan == nilChan {
+		return closedChan
+	}
+
+	// the loaded waitChan was set by a competing Wait call, and same as for
+	// the one swapped above, we need to be sure that it will be closed by a
+	// Free call, which happens only if the counter is still not 0.
+	// otherwise, the last Free call may have run before that waitChan was
+	// set, finding nothing to close, and nothing will ever close it.
+	//
+	// note: the order matters, the counter must be read after the waitChan,
+	// so that a Free call that zeros the counter after this read is one that
+	// will find that waitChan and close it.
+	pending, active := counterParts(g.counter.Load())
+	if pending <= 0 && active <= 0 {
 		return closedChan
 	}
 
