@@ -2,6 +2,8 @@ package sema_test
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -403,4 +405,242 @@ func TestGroupCounters(t *testing.T) {
 			t.Errorf("Group pending count should be 0, got %d", pending)
 		}
 	})
+}
+
+// Every Wait call must return once the Group reaches zero, including the ones
+// that start while the last Free call is running.
+//
+// Two Wait calls can both find the Group non-zero with no channel set, and
+// race to set one. In between, the last Free call can run, and find no channel
+// to close:
+//
+//	Wait 1                Wait 2                Free (last)
+//	------                ------                -----------
+//	no channel,           no channel,
+//	Group is non-zero     Group is non-zero
+//	                                            counter: 1 -> 0
+//	                                            no channel, nothing to close
+//	sets its channel,
+//	Group is zero now,
+//	returns
+//	                      fails to set its own,
+//	                      takes Wait 1's channel,
+//	                      which nothing will close
+func TestGroupWaitRaceLastFree(t *testing.T) {
+	sizes := []int{0, 2}
+	for _, size := range sizes {
+		t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
+			t.Parallel()
+
+			const waiters = 4
+			iters := 300_000
+			if testing.Short() {
+				iters = 30_000
+			}
+
+			for i := range iters {
+				sg := sema.NewGroup(size)
+				sg.Reserve()
+
+				done := make(chan struct{}, waiters)
+				for range waiters {
+					go func() {
+						sg.Wait()
+						done <- struct{}{}
+					}()
+				}
+				go sg.Free()
+
+				for range waiters {
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second):
+						t.Fatalf("iteration %d: a Wait call is still blocked with ActiveCount=%d",
+							i, sg.ActiveCount(),
+						)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A Free call must not wake up a Wait call, or close a WaitChan channel, on
+// behalf of a zero that the Group has already left.
+//
+// Free updates the counter first, and notifies the wait calls after, based on
+// the counter value it got from that update. In between, the Group can leave
+// zero again and a wait call can start:
+//
+//	Free (goroutine)                      caller
+//	----------------                      ------
+//	counter: 1 -> 0
+//	                                      Reserve: counter 0 -> 1
+//	                                      WaitChan: creates the channel,
+//	                                        since the Group is non-zero
+//	notify with the stale zero:
+//	  closes the channel
+//
+// The channel is then closed while there's still a reservation that hasn't
+// been freed, so a Wait call returns before the work it's waiting for is done.
+func TestGroupWaitChanStaleFree(t *testing.T) {
+	sizes := []int{0, 2}
+	for _, size := range sizes {
+		t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
+			t.Parallel()
+
+			iters := 2_000_000
+			if testing.Short() {
+				iters = 200_000
+			}
+
+			for i := range iters {
+				sg := sema.NewGroup(size)
+
+				// the first reservation is freed concurrently with the rest.
+				sg.Reserve()
+				freed := make(chan struct{})
+				go func() {
+					sg.Free()
+					close(freed)
+				}()
+
+				// the second reservation is held for the whole check.
+				sg.Reserve()
+				waitChan := sg.WaitChan()
+
+				// once the first Free has fully returned, nothing else can
+				// close the channel until the second reservation is freed.
+				<-freed
+				select {
+				case <-waitChan:
+					t.Fatalf("iteration %d: WaitChan is closed with ActiveCount=%d",
+						i, sg.ActiveCount())
+				default:
+				}
+
+				// freeing the last reservation must close the channel, and
+				// it's closed by the time Free returns.
+				sg.Free()
+				select {
+				case <-waitChan:
+				default:
+					t.Fatalf("iteration %d: WaitChan isn't closed after the last Free", i)
+				}
+			}
+		})
+	}
+}
+
+// helperWaitGroupCounts blocks until the Group's counters reach the provided
+// values, which is how the tests below know that their Reserve calls are
+// blocked, before moving on.
+func helperWaitGroupCounts(t *testing.T, sg *sema.Group, pending, active int) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for sg.PendingCount() != pending || sg.ActiveCount() != active {
+		if time.Now().After(deadline) {
+			t.Fatalf("Group counters are stuck at pending=%d active=%d, want pending=%d active=%d",
+				sg.PendingCount(), sg.ActiveCount(), pending, active)
+		}
+		runtime.Gosched()
+	}
+}
+
+// A FreeN call that frees room for more than one blocked Reserve call must
+// let all of them in, without waiting for any further Free call.
+//
+// A Free call notifies a single blocked call, so the one that gets in has to
+// pass the notification on, for as long as there's room.
+func TestGroupFreeNWakesAll(t *testing.T) {
+	t.Parallel()
+
+	const size = 2
+	iters := 20_000
+	if testing.Short() {
+		iters = 2_000
+	}
+
+	for i := range iters {
+		sg := sema.NewGroup(size)
+		sg.ReserveN(nil, size)
+
+		// block as many Reserve calls as there's going to be room for.
+		got := make(chan struct{}, size)
+		for range size {
+			go func() {
+				sg.Reserve()
+				got <- struct{}{}
+			}()
+		}
+		helperWaitGroupCounts(t, sg, size, size)
+
+		sg.FreeN(size)
+
+		for n := range size {
+			select {
+			case <-got:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("iteration %d: only %d of %d Reserve calls got in after FreeN(%d): pending=%d active=%d",
+					i, n, size, size, sg.PendingCount(), sg.ActiveCount())
+			}
+		}
+
+		sg.FreeN(size)
+	}
+}
+
+// A blocked call that needs more room than there is holds back the smaller
+// calls that come after it, even the ones there's room for.
+// Once that call aborts, all the smaller calls that fit must get in, without
+// waiting for any Free call.
+func TestGroupAbortWakesAll(t *testing.T) {
+	t.Parallel()
+
+	const size = 3
+	iters := 20_000
+	if testing.Short() {
+		iters = 2_000
+	}
+
+	for i := range iters {
+		sg := sema.NewGroup(size)
+
+		// leave room for 2.
+		sg.Reserve()
+
+		// the big call needs the whole Group, so it blocks.
+		abort := make(chan struct{})
+		bigDone := make(chan bool, 1)
+		go func() { bigDone <- sg.ReserveN(abort, size) }()
+		helperWaitGroupCounts(t, sg, size, 1)
+
+		// the small calls fit, but block behind the big one.
+		const smalls = size - 1
+		got := make(chan struct{}, smalls)
+		for range smalls {
+			go func() {
+				sg.Reserve()
+				got <- struct{}{}
+			}()
+		}
+		helperWaitGroupCounts(t, sg, size+smalls, 1)
+
+		close(abort)
+		if <-bigDone {
+			t.Fatalf("iteration %d: the aborted call got in", i)
+		}
+
+		for n := range smalls {
+			select {
+			case <-got:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("iteration %d: only %d of %d Reserve calls got in after the abort: pending=%d active=%d",
+					i, n, smalls, sg.PendingCount(), sg.ActiveCount())
+			}
+		}
+
+		sg.FreeN(size)
+	}
 }
